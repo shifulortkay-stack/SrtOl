@@ -2,7 +2,7 @@
 <html lang="uz"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SRT oluvchi</title>
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <style>
 :root{color-scheme:dark}
 body{margin:0;padding:10px;background:#17181a;color:#eee;font:15px system-ui,sans-serif}
@@ -26,7 +26,6 @@ button,select{font:inherit;padding:10px 14px;border:0;border-radius:8px;backgrou
 <canvas id="c"></canvas>
 <label><input type="checkbox" id="edge" checked> Yozuv qora hoshiyali</label>
 <label><input type="checkbox" id="all" checked> Videoning boshidan</label>
-<label><input type="checkbox" id="bw" checked> Oq yozuvni ajratish</label>
 <label>Oqlik darajasi<input type="range" id="th" min="120" max="245" value="190"></label>
 <select id="lang"><option value="chi_sim">Xitoycha</option><option value="eng">Inglizcha</option><option value="chi_sim+eng">Ikkalasi</option></select>
 <button id="go">Boshlash</button><button id="dl">SRT yuklab olish</button>
@@ -38,30 +37,48 @@ const $=id=>document.getElementById(id),v=$('v'),c=$('c'),g=c.getContext('2d',{w
 let name='subtitr',running=false;
 const say=t=>$('st').textContent=t;
 const time=t=>{const ms=Math.round(t*1000),p=(n,l=2)=>String(n).padStart(l,'0');return p(ms/36e5|0)+':'+p((ms/6e4|0)%60)+':'+p((ms/1000|0)%60)+','+p(ms%1000,3)};
-function grab(shift=0){
+const full=document.createElement('canvas'),fg=full.getContext('2d',{willReadFrequently:true});
+function runs(count,gap){
+  const out=[];let cur=null;
+  for(let i=0;i<count.length;i++){
+    if(count[i]<2)continue;
+    if(cur&&i-cur.b<=gap){cur.b=i;cur.n+=count[i]}else{cur={a:i,b:i,n:count[i]};out.push(cur)}
+  }
+  return out.sort((x,y)=>y.n-x.n)[0];
+}
+function grab(){
   if(!v.videoWidth)return null;
-  const y=v.videoHeight*$('top').value/100,h=Math.min(v.videoHeight-y,v.videoHeight*$('h').value/100);
-  const W=c.width=Math.min(2000,Math.max(1600,v.videoWidth)),H=c.height=Math.round(h*W/v.videoWidth);
-  g.imageSmoothingQuality='high';
-  g.drawImage(v,0,y,v.videoWidth,h,0,0,W,H);
-  const img=g.getImageData(0,0,W,H),d=img.data,th=+$('th').value+shift;
-  const L=new Uint8Array(W*H),T=new Uint8Array(W*H),r=Math.max(3,Math.round(W/320));
+  const y0=v.videoHeight*$('top').value/100,h=Math.min(v.videoHeight-y0,v.videoHeight*$('h').value/100);
+  const W=full.width=v.videoWidth,H=full.height=Math.max(1,Math.round(h));
+  fg.drawImage(v,0,y0,W,h,0,0,W,H);
+  const d=fg.getImageData(0,0,W,H).data,th=+$('th').value,edge=$('edge').checked;
+  const L=new Uint8Array(W*H),T=new Uint8Array(W*H),r=Math.max(2,Math.round(W/400));
   for(let i=0;i<L.length;i++)L[i]=Math.min(d[i*4],d[i*4+1],d[i*4+2]);
-  const dark=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&L[y*W+x]<110;
+  const dark=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&L[y*W+x]<120;
+  const rows=new Int32Array(H);
   for(let y=0,i=0;y<H;y++)for(let x=0;x<W;x++,i++){
     if(L[i]<=th)continue;
-    if(!$('edge').checked){T[i]=1;continue}
-    let n=0;
-    for(const k of [r,r*2]){if(dark(x-k,y)||dark(x+k,y))n|=1;if(dark(x,y-k)||dark(x,y+k))n|=2}
-    if(n===3)T[i]=1;
+    let n=edge?0:3;
+    if(edge)for(const k of [r,r*2]){if(dark(x-k,y)||dark(x+k,y))n|=1;if(dark(x,y-k)||dark(x,y+k))n|=2}
+    if(n===3){T[i]=1;rows[y]++}
   }
   const mask=[];let on=0;
-  for(let y=0;y<H;y+=3)for(let x=0;x<W;x+=3){const m=T[y*W+x];mask.push(m);on+=m}
-  if($('bw').checked){
-    for(let i=0;i<T.length;i++)d[i*4]=d[i*4+1]=d[i*4+2]=T[i]?0:255;
-    g.putImageData(img,0,0);
+  for(let y=0;y<H;y+=2)for(let x=0;x<W;x+=2){const m=T[y*W+x];mask.push(m);on+=m}
+  const line=runs(rows,3);let box=null;
+  if(line&&line.b-line.a>=8){
+    const lh=line.b-line.a+1,cols=new Int32Array(W);
+    for(let y=line.a;y<=line.b;y++)for(let x=0;x<W;x++)cols[x]+=T[y*W+x];
+    const part=runs(cols,lh*2);
+    if(part){
+      const p=Math.round(lh*.3),x=Math.max(0,part.a-p),y=Math.max(0,line.a-p);
+      box={x,y,w:Math.min(W,part.b+p)-x,h:Math.min(H,line.b+p)-y};
+    }
   }
-  return {mask,on};
+  if(box){
+    c.height=48;c.width=Math.max(48,Math.min(1600,Math.round(48*box.w/box.h)));
+    g.imageSmoothingQuality='high';g.drawImage(full,box.x,box.y,box.w,box.h,0,0,c.width,48);
+  }else{c.width=320;c.height=48;g.clearRect(0,0,320,48)}
+  return {mask,on:box?on:0};
 }
 v.addEventListener('loadedmetadata',()=>$('seek').max=v.duration);
 v.addEventListener('timeupdate',()=>{$('seek').value=v.currentTime;const t=v.currentTime;$('tm').textContent=(t/60|0)+':'+String((t|0)%60).padStart(2,'0')});
@@ -72,7 +89,7 @@ function preview(){
   $('frame').style.top=$('top').value+'%';$('frame').style.height=$('h').value+'%';
   if(!running)grab();
 }
-['top','h','th','bw','edge'].forEach(i=>$(i).oninput=preview);
+['top','h','th','edge'].forEach(i=>$(i).oninput=preview);
 v.onseeked=v.onloadeddata=preview;
 $('f').onchange=e=>{const f=e.target.files[0];if(!f)return;name=f.name.replace(/\.\w+$/,'');v.src=URL.createObjectURL(f);try{subs=JSON.parse(localStorage.getItem('srt:'+name))||[]}catch(x){subs=[]}show()};
 const seek=t=>new Promise(r=>{v.addEventListener('seeked',r,{once:true});v.currentTime=t});
@@ -89,15 +106,41 @@ function alike(a,b){
   }
   return 1-row[b.length]/Math.max(a.length,b.length,1);
 }
-function clean(data,lang){
-  const raw=data.text.replace(/\n+/g,' ').trim();
-  if(lang==='chi_sim'){
-    const text=(raw.replace(/\s+/g,'').match(/[\u4e00-\u9fff，。？！、…]/g)||[]).join('').replace(/^[，。、]+|[，。、]+$/g,'');
-    const n=(text.match(/[\u4e00-\u9fff]/g)||[]).length;
-    return n>=2&&data.confidence>30||n===1&&data.confidence>75?text:'';
+let model,dict;
+async function cached(url){
+  try{
+    const store=await caches.open('ocr-v5');
+    let r=await store.match(url);
+    if(!r){r=await fetch(url);if(!r.ok)throw new Error('Model yuklanmadi');await store.put(url,r.clone())}
+    return r;
+  }catch(e){const r=await fetch(url);if(!r.ok)throw new Error('Model yuklanmadi');return r}
+}
+async function load(){
+  if(model)return;
+  const base='https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/main/';
+  ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+  dict=(await (await cached(base+'ppocrv5_dict.txt')).text()).replace(/\r/g,'').replace(/\n$/,'').split('\n');
+  model=await ort.InferenceSession.create(new Uint8Array(await (await cached(base+'ppocrv5_rec_infer.onnx')).arrayBuffer()));
+}
+async function read(lang){
+  const W=c.width,d=g.getImageData(0,0,W,48).data,n=W*48,x=new Float32Array(n*3);
+  for(let i=0;i<n;i++)for(let k=0;k<3;k++)x[k*n+i]=d[i*4+2-k]/127.5-1;
+  const out=await model.run({[model.inputNames[0]]:new ort.Tensor('float32',x,[1,3,48,W])});
+  const o=out[model.outputNames[0]],[,T,C]=o.dims,p=o.data;
+  let text='',sum=0,count=0,last=0;
+  for(let t=0;t<T;t++){
+    let best=0,max=p[t*C];
+    for(let k=1;k<C;k++)if(p[t*C+k]>max){max=p[t*C+k];best=k}
+    if(best&&best!==last){text+=best>dict.length?' ':dict[best-1];sum+=max;count++}
+    last=best;
   }
-  const text=raw.replace(/[|~_^<>{}\[\]\\=]/g,'').replace(/\s+/g,' ').trim();
-  return data.confidence>45&&/[A-Za-z\u4e00-\u9fff]{2}/.test(text)?text:'';
+  const conf=count?sum/count*100:0;
+  text=text.trim();
+  if(lang==='chi_sim')text=text.replace(/\s+/g,'');
+  text=text.replace(/^[，。、,.·\-_|]+|[，、,·\-_|]+$/g,'');
+  const cjk=(text.match(/[\u4e00-\u9fff]/g)||[]).length,latin=/[A-Za-z]{2}|^(I|A)\b/.test(text);
+  const ok=lang==='chi_sim'?cjk>0:lang==='eng'?latin:cjk>0||latin;
+  return {text:ok&&conf>(text.length>1?65:85)?text:'',conf};
 }
 let subs=[];
 const save=()=>{try{localStorage.setItem('srt:'+name,JSON.stringify(subs))}catch(e){}};
@@ -114,28 +157,16 @@ function item(s){
   d.append(t);return d;
 }
 function show(){subs.sort((a,b)=>a.a-b.a);$('out').replaceChildren(...subs.map(item));save()}
-async function read(worker,lang){
-  let best={text:'',conf:0};
-  for(const shift of [0,-30]){
-    grab(shift);
-    const {data}=await worker.recognize(c);
-    const text=clean(data,lang);
-    if(text&&data.confidence>best.conf)best={text,conf:data.confidence};
-    if(best.conf>85)break;
-  }
-  return best;
-}
 const srt=()=>subs.map((s,i)=>(i+1)+'\n'+time(s.a)+' --> '+time(s.z)+'\n'+s.text).join('\n\n')+'\n';
 $('go').onclick=async()=>{
   if(running){running=false;return}
   if(!v.videoWidth){say('Avval video tanlang');return}
   running=true;$('go').textContent='To‘xtatish';v.pause();
-  let worker,lock;
+  let lock;
   try{
-    say('Til fayli yuklanmoqda (internet kerak)...');
+    say('Model yuklanmoqda (birinchi marta internet kerak)...');
     const lang=$('lang').value;
-    worker=await Tesseract.createWorker(lang);
-    await worker.setParameters({tessedit_pageseg_mode:'7'});
+    await load();
     try{lock=await navigator.wakeLock.request('screen')}catch(e){}
     const step=.2,start=$('all').checked?0:v.currentTime;
     subs=subs.filter(s=>s.a<start);show();let prev=null,cur=null;
@@ -153,7 +184,7 @@ $('go').onclick=async()=>{
         if(blank){if(cur)cur.z=edge;prev=cur=null}
         else{
           await seek(t);
-          const r=await read(worker,lang);
+          const r=await read(lang);
           prev=f;
           if(!r.text){if(cur)cur.z=edge;cur=null}
           else if(cur&&alike(cur.text,r.text)>=.6){
@@ -171,7 +202,6 @@ $('go').onclick=async()=>{
     show();
     say('Tayyor: '+subs.length+' ta qator');
   }catch(e){say('Xato: '+e.message)}
-  if(worker)await worker.terminate();
   if(lock)lock.release();
   running=false;$('go').textContent='Boshlash';
 };
